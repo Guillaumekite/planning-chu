@@ -17,10 +17,16 @@ export type TpWorkByName = Record<string, Record<number, boolean>>;
 /** doctor name → (day → status) for présence (P) requests : pending | approved | refused. */
 export type PresenceByName = Record<string, Record<number, string>>;
 
+/**
+ * Les disponibilités d'un mois. `rosterOnly` restreint (en SQL, côté serveur) aux médecins
+ * cochés « Ce mois » pour ce mois-là (table `rosters`) : les données des autres ne sortent pas
+ * de la base. Les lignes `availability` des décochés restent intactes — les recocher les rend.
+ */
 export async function getAvailability(
   year: number,
   month: number,
   doctorId?: number,
+  opts: { rosterOnly?: boolean } = {},
 ): Promise<{
   availability: AvailabilityByName; congeStatus: CongeStatusByName; congeNote: CongeNoteByName; univ: UnivByName; tpWork: TpWorkByName;
   presence: PresenceByName; presenceNote: CongeNoteByName;
@@ -28,7 +34,10 @@ export async function getAvailability(
   await ensureSchema();
   const params: unknown[] = [year, month];
   let where = 'a.year = $1 AND a.month = $2';
-  if (doctorId != null) { params.push(doctorId); where += ` AND a.doctor_id = $3`; }
+  if (doctorId != null) { params.push(doctorId); where += ` AND a.doctor_id = $${params.length}`; }
+  if (opts.rosterOnly) {
+    where += ` AND EXISTS (SELECT 1 FROM rosters r WHERE r.year = a.year AND r.month = a.month AND r.doctor_id = a.doctor_id)`;
+  }
   const rows = await query<{
     name: string; day: number; state: AvailState; conge_status: string | null; conge_note: string | null; univ: boolean; tp_work: boolean;
     presence_req: boolean; presence_status: string | null; presence_note: string | null;

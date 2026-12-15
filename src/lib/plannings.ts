@@ -1,6 +1,7 @@
 // Data access for published plannings (the consultable monthly schedule).
 import { query, queryOne } from '@/db/client';
 import { ensureSchema } from '@/db/schema';
+import { gridLoad, type GridLoad } from './roster-impact';
 
 export type PlanningRow = {
   year: number;
@@ -98,4 +99,14 @@ export async function listPublishedMonths(): Promise<{ year: number; month: numb
   return query<{ year: number; month: number }>(
     `SELECT year, month FROM plannings WHERE status = 'published' ORDER BY year, month`,
   );
+}
+
+/**
+ * Le planning PUBLIÉ de (year, month) contient-il encore ce médecin ? (signalement à l'admin
+ * quand il le retire du roster — lecture seule, rien n'est modifié). Les brouillons ne sont
+ * pas en base (ils vivent dans le navigateur de l'admin) : ils ne peuvent pas être vérifiés ici.
+ */
+export async function publishedLoad(year: number, month: number, name: string): Promise<GridLoad | null> {
+  const p = await getPublished(year, month);
+  return p ? gridLoad(p.grid, name) : null;
 }

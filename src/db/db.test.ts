@@ -1,9 +1,15 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import bcrypt from 'bcryptjs';
 import { query, queryOne } from './client';
 import { ensureSchema } from './schema';
 import { setCell, setPresenceStatus, getAvailability } from '@/lib/availability';
-import { setAccount, deleteDoctor } from '@/lib/doctors';
+import { setAccount, deleteDoctor, setRoster, getRoster } from '@/lib/doctors';
+import { savePublished } from '@/lib/plannings';
+import type { Session } from '@/lib/auth';
+
+// Les routes API lisent la session via cookies() (contexte requête Next) : on la simule.
+const session: { current: Session | null } = { current: null };
+vi.mock('@/lib/auth', () => ({ getSession: async () => session.current }));
 
 // Uses the embedded PGlite database (no external Postgres needed).
 describe('database layer (PGlite)', () => {
@@ -251,5 +257,117 @@ describe('équité V2 — accès données (PGlite)', () => {
     expect(await getEquityV2()).toBe(false);
     await setEquityV2(true);
     expect(await getEquityV2()).toBe(true);
+  });
+});
+
+// Roster du mois = source de vérité de « travaille ce mois-là » : filtre la page Disponibilités,
+// le retrait admin décoche, le recochage rend les dispos, un non-admin est bloqué.
+describe('roster du mois × page Disponibilités', () => {
+  const Y = 2027, M = 3;
+  let a: number, b: number;
+  const admin: Session = { userId: 1, username: 'admin', role: 'admin', doctorId: null, mustChangePassword: false };
+  const medecin = (doctorId: number): Session => ({ userId: 2, username: 'x', role: 'medecin', doctorId, mustChangePassword: false });
+  const get = async (mod: { GET: (r: Request) => Promise<Response> }, qs: string) => mod.GET(new Request(`http://t/api?${qs}`));
+  const send = async (fn: (r: Request) => Promise<Response>, body: unknown) =>
+    fn(new Request('http://t/api', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }));
+
+  beforeAll(async () => {
+    await query('DELETE FROM users');
+    await query('DELETE FROM doctors');
+    await query(`DELETE FROM plannings WHERE year = $1 AND month = $2`, [Y, M]);
+    a = (await queryOne<{ id: number }>(`INSERT INTO doctors (name) VALUES ('ALPHA') RETURNING id`))!.id;
+    b = (await queryOne<{ id: number }>(`INSERT INTO doctors (name) VALUES ('BRAVO') RETURNING id`))!.id;
+    await setCell(a, Y, M, 4, 'souhait_garde');
+    await setCell(b, Y, M, 5, 'conge');
+    await setCell(b, Y, M, 9, 'no_garde', true);
+    await setRoster(Y, M, [a, b]);
+  });
+
+  it('getAvailability rosterOnly : un médecin décoché est exclu en SQL', async () => {
+    await setRoster(Y, M, [a]);
+    const av = await getAvailability(Y, M, undefined, { rosterOnly: true });
+    expect(Object.keys(av.availability)).toEqual(['ALPHA']);
+    expect(av.univ.BRAVO).toBeUndefined();
+    // Sans filtre (solde, etc.) rien ne change.
+    expect((await getAvailability(Y, M)).availability.BRAVO).toEqual({ 5: 'conge', 9: 'no_garde' });
+    await setRoster(Y, M, [a, b]);
+  });
+
+  it('GET /api/availability : admin et médecin coché ne reçoivent que les cochés', async () => {
+    const route = await import('@/app/api/availability/route');
+    await setRoster(Y, M, [a]);
+    session.current = admin;
+    let d = await (await get(route, `year=${Y}&month=${M}`)).json();
+    expect(d.doctorIds).toEqual([a]);
+    expect(Object.keys(d.availability)).toEqual(['ALPHA']);
+    session.current = medecin(a);
+    d = await (await get(route, `year=${Y}&month=${M}`)).json();
+    expect(d.onRoster).toBe(true);
+    expect(Object.keys(d.availability)).toEqual(['ALPHA']);
+    await setRoster(Y, M, [a, b]);
+  });
+
+  it('médecin NON coché : ne reçoit rien et ne peut pas écrire (403)', async () => {
+    const route = await import('@/app/api/availability/route');
+    await setRoster(Y, M, [a]);
+    session.current = medecin(b);
+    const d = await (await get(route, `year=${Y}&month=${M}`)).json();
+    expect(d).toMatchObject({ onRoster: false, doctorIds: [], availability: {} });
+    const res = await send(route.PUT, { year: Y, month: M, day: 10, state: 'souhait_garde' });
+    expect(res.status).toBe(403);
+    expect(await queryOne(`SELECT 1 FROM availability WHERE doctor_id = $1 AND year = $2 AND month = $3 AND day = 10`, [b, Y, M])).toBeNull();
+    // Coché, il peut écrire.
+    session.current = medecin(a);
+    expect((await send(route.PUT, { year: Y, month: M, day: 10, state: 'souhait_garde' })).status).toBe(200);
+    await setCell(a, Y, M, 10, 'dispo');
+    await setRoster(Y, M, [a, b]);
+  });
+
+  it('DELETE /api/roster : refusé à un non-admin (401), rien ne bouge', async () => {
+    const route = await import('@/app/api/roster/route');
+    session.current = medecin(a);
+    const del = (body: unknown) => route.DELETE(new Request('http://t/api/roster', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }));
+    expect((await del({ year: Y, month: M, doctorId: b })).status).toBe(401);
+    session.current = null;
+    expect((await del({ year: Y, month: M, doctorId: b })).status).toBe(401);
+    expect((await getRoster(Y, M)).sort()).toEqual([a, b].sort());
+  });
+
+  it('DELETE /api/roster (admin) = décochage ; dispos conservées ; recochage = données retrouvées', async () => {
+    const route = await import('@/app/api/roster/route');
+    const avRoute = await import('@/app/api/availability/route');
+    session.current = admin;
+    const res = await route.DELETE(new Request('http://t/api/roster', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ year: Y, month: M, doctorId: b }) }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, removed: true, published: null });
+    // Même source de vérité que la case « Ce mois » de l'admin (GET /api/roster).
+    expect((await (await get(route, `year=${Y}&month=${M}`)).json()).doctorIds).toEqual([a]);
+    // Invisible sur la page Disponibilités…
+    expect(Object.keys((await (await get(avRoute, `year=${Y}&month=${M}`)).json()).availability)).toEqual(['ALPHA']);
+    // … mais ses dispos sont toujours en base.
+    const n = await queryOne<{ n: number }>(`SELECT count(*)::int AS n FROM availability WHERE doctor_id = $1 AND year = $2 AND month = $3`, [b, Y, M]);
+    expect(n?.n).toBe(2);
+    // Recoché par l'admin (PUT /api/roster, comme la case « Ce mois ») → tout réapparaît.
+    expect((await send(route.PUT, { year: Y, month: M, doctorIds: [a, b] })).status).toBe(200);
+    const d = await (await get(avRoute, `year=${Y}&month=${M}`)).json();
+    expect(d.availability.BRAVO).toEqual({ 5: 'conge', 9: 'no_garde' });
+    expect(d.univ.BRAVO).toEqual({ 9: true });
+    expect(d.congeStatus.BRAVO).toEqual({ 5: 'pending' });
+  });
+
+  it('planning publié contenant le médecin : signalé (avant et après), jamais modifié', async () => {
+    const route = await import('@/app/api/roster/route');
+    session.current = admin;
+    const grid = { ALPHA: { 1: 'G1', 2: 'RS' }, BRAVO: { 1: 'G2', 2: 'RS', 3: 'BM', 4: 'IRM+G1' } };
+    await savePublished(Y, M, grid, [], null);
+    const pre = await (await get(route, `year=${Y}&month=${M}&doctorId=${b}`)).json();
+    expect(pre.published).toEqual({ gardes: 2, jours: 4, gardeDays: [1, 4] });
+    const res = await route.DELETE(new Request('http://t/api/roster', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ year: Y, month: M, doctorId: b }) }));
+    expect((await res.json()).published).toEqual({ gardes: 2, jours: 4, gardeDays: [1, 4] });
+    const row = await queryOne<{ grid: unknown }>(`SELECT grid FROM plannings WHERE year = $1 AND month = $2`, [Y, M]);
+    const stored = typeof row!.grid === 'string' ? JSON.parse(row!.grid) : row!.grid;
+    expect(stored).toEqual(grid);
+    await query(`DELETE FROM plannings WHERE year = $1 AND month = $2`, [Y, M]);
+    session.current = null;
   });
 });

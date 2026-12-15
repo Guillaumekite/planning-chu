@@ -127,3 +127,26 @@ export async function setRoster(year: number, month: number, doctorIds: number[]
     await query(`INSERT INTO rosters (year, month, doctor_id) VALUES ($1, $2, $3)`, [year, month, id]);
   }
 }
+
+export async function isOnRoster(year: number, month: number, doctorId: number): Promise<boolean> {
+  await ensureSchema();
+  return !!(await queryOne(
+    `SELECT 1 FROM rosters WHERE year = $1 AND month = $2 AND doctor_id = $3`,
+    [year, month, doctorId],
+  ));
+}
+
+/**
+ * Décoche UN médecin pour un mois (même source de vérité que la case « Ce mois » de l'admin).
+ * Suppression ciblée d'une seule ligne — pas de réécriture de toute la liste — et rien d'autre :
+ * ses disponibilités (table `availability`) sont conservées et réapparaissent s'il est recoché.
+ * Renvoie false s'il n'était pas coché.
+ */
+export async function removeFromRoster(year: number, month: number, doctorId: number): Promise<boolean> {
+  await ensureSchema();
+  const rows = await query(
+    `DELETE FROM rosters WHERE year = $1 AND month = $2 AND doctor_id = $3 RETURNING doctor_id`,
+    [year, month, doctorId],
+  );
+  return rows.length > 0;
+}

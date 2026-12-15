@@ -36,6 +36,12 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
   const [presenceNote, setPresenceNote] = useState<CongeNote>({});
   const [brush, setBrush] = useState<Brush>('souhait_garde');
   const [savedMsg, setSavedMsg] = useState('');
+  // Roster du mois (cases « Ce mois » de l'admin) — renvoyé par /api/availability, qui ne
+  // renvoie QUE les données des médecins cochés. null = pas encore chargé.
+  const [rosterIds, setRosterIds] = useState<number[] | null>(null);
+  const [onRoster, setOnRoster] = useState(true);
+  // Signalement après un retrait : le planning publié du mois contient encore le médecin.
+  const [removalNotice, setRemovalNotice] = useState<{ name: string; month: string; gardes: number; jours: number; gardeDays: number[] } | null>(null);
 
   useEffect(() => {
     fetch('/api/doctors').then((r) => (r.ok ? r.json() : { doctors: [] })).then((d) => {
@@ -55,11 +61,17 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
       setSavedUniv(d.univ ?? {}); setPendingUniv(d.univ ?? {});
       setSavedTp(d.tpWork ?? {}); setPendingTp(d.tpWork ?? {});
       setSavedP(d.presence ?? {}); setPendingP(d.presence ?? {}); setPresenceNote(d.presenceNote ?? {});
+      setRosterIds(d.doctorIds ?? []); setOnRoster(d.onRoster !== false);
     }
   }, [year, month]);
   useEffect(() => { loadAvail(); }, [loadAvail]);
 
   const days = buildMonth(year, month, DEFAULT_WEIGHTS, []);
+  // Lignes affichées : uniquement les médecins cochés pour ce mois (filtre déjà appliqué aux
+  // données par le serveur ; ici on ne fait que choisir les lignes de la grille).
+  const rosterSet = new Set(rosterIds ?? []);
+  const visible = doctors.filter((d) => rosterSet.has(d.id));
+  const monthLabel = `${MONTHS_FR[month - 1].toLowerCase()} ${year}`;
   const dirty = JSON.stringify(saved) !== JSON.stringify(pending)
     || JSON.stringify(savedUniv) !== JSON.stringify(pendingUniv)
     || JSON.stringify(savedTp) !== JSON.stringify(pendingTp)
@@ -78,11 +90,11 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
   // row is part-time — exactly like the Univ brush for universitaire doctors.
   const hasPartTime = isAdmin || !!self?.partTime;
   // Les légendes, elles, s'affichent dès qu'une ligne visible porte le marqueur.
-  const showUnivLegend = hasUniversitaire || doctors.some((d) => d.universitaire);
-  const showTpLegend = hasPartTime || doctors.some((d) => d.partTime);
+  const showUnivLegend = hasUniversitaire || visible.some((d) => d.universitaire);
+  const showTpLegend = hasPartTime || visible.some((d) => d.partTime);
   // Pinceau P : l'admin le voit toujours ; un médecin seulement si sa fiche a le profil « P ».
   const hasPresence = isAdmin || !!self?.presence;
-  const showPresenceLegend = hasPresence || doctors.some((d) => d.presence);
+  const showPresenceLegend = hasPresence || visible.some((d) => d.presence);
   const presenceOf = (name: string, day: number): string | undefined => pendingP[name]?.[day];
 
   function cellLook(name: string, day: number): { label: string; cls: string } {
@@ -136,14 +148,14 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
   const fmtRange = (r: { start: number; end: number }) =>
     r.start === r.end ? `le ${r.start} ${m}` : `du ${r.start} au ${r.end} ${m}`;
   // Le récap des refus reste personnel pour un médecin (le motif des autres n'y a pas sa place).
-  const recapDoctors = isAdmin ? doctors : doctors.filter((d) => d.id === doctorId);
+  const recapDoctors = isAdmin ? visible : visible.filter((d) => d.id === doctorId);
   const anyRefused = recapDoctors.some((d) => refusedRuns(d.name).length > 0);
   // P refusés : on ne garde que les demandes encore posées (statut enregistré = refused).
   const refusedP = (name: string) => refusedRuns(name, savedP, presenceNote);
   const anyRefusedP = recapDoctors.some((d) => refusedP(d.name).length > 0);
 
   function apply(name: string, day: number) {
-    const doc = doctors.find((d) => d.name === name);
+    const doc = visible.find((d) => d.name === name);
     if (!doc || !canEdit(doc)) return;
     setSavedMsg('');
     if (brush === 'univ') {
@@ -210,7 +222,7 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
     if (dirty && !confirm('Tu as des modifications non enregistrées. Continuer sans enregistrer ?')) return;
     let m = month + delta, y = year;
     if (m < 1) { m = 12; y -= 1; } else if (m > 12) { m = 1; y += 1; }
-    setMonth(m); setYear(y);
+    setMonth(m); setYear(y); setRemovalNotice(null); setSavedMsg('');
   }
 
   async function save() {
@@ -246,6 +258,29 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
     setSavedMsg(`✓ ${changes.length} modification(s) enregistrée(s).`);
   }
 
+  /** Admin : retire le médecin du planning du mois (= décoche « Ce mois » côté admin). Ses
+   * disponibilités sont conservées ; un planning publié qui le contient est signalé, pas modifié. */
+  async function removeFromMonth(doc: Doc) {
+    if (dirty) { alert('Enregistre d\'abord tes modifications en cours avant de retirer un médecin.'); return; }
+    setSavedMsg(''); setRemovalNotice(null);
+    const r = await fetch(`/api/roster?year=${year}&month=${month}&doctorId=${doc.id}`);
+    const info = r.ok ? await r.json() : {};
+    const pub = info.published as { gardes: number; jours: number; gardeDays: number[] } | null | undefined;
+    const warn = pub
+      ? `\n\n⚠ Le planning PUBLIÉ de ${monthLabel} contient ${doc.name} (${pub.gardes} garde(s), ${pub.jours} jour(s) affecté(s)). Il ne sera PAS modifié automatiquement.`
+      : '';
+    if (!confirm(`Retirer ${doc.name} du planning de ${monthLabel} ?\n\nSes disponibilités saisies sont conservées : le recocher dans « Planning des gardes » les fera réapparaître.${warn}`)) return;
+    const res = await fetch('/api/roster', {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ year, month, doctorId: doc.id }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { alert(data.error ?? 'Échec du retrait.'); return; }
+    await loadAvail();
+    setSavedMsg(`✓ ${doc.name} retiré(e) du planning de ${monthLabel}.`);
+    if (data.published) setRemovalNotice({ name: doc.name, month: monthLabel, ...data.published });
+  }
+
   async function logout() {
     await fetch('/api/auth/logout', { method: 'POST' });
     window.location.href = '/';
@@ -269,7 +304,7 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
       </div>
       <p className="mb-4 text-sm text-gray-500">
         Choisis un état, applique-le sur les jours, puis clique <b>Enregistrer</b>.
-        {!isAdmin && <> Ta ligne est en haut ; celles des autres médecins sont affichées à titre indicatif (lecture seule).</>}
+        {!isAdmin && onRoster && <> Ta ligne est en haut ; celles des autres médecins sont affichées à titre indicatif (lecture seule).</>}
       </p>
       {!isAdmin && doctorId == null && (
         <p className="mb-4 rounded border border-amber-300 bg-amber-50 p-2 text-sm text-amber-800">
@@ -277,6 +312,7 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
         </p>
       )}
 
+      {(isAdmin || onRoster) && (
       <div className="mb-4 flex flex-wrap items-center gap-2">
         <span className="text-sm text-gray-500">État :</span>
         {AVAIL_STATES.map((s) => (
@@ -304,6 +340,7 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
           </button>
         )}
       </div>
+      )}
 
       {/* Tout est ancré à GAUCHE avec des largeurs fixes : rien ne se déplace selon la longueur
           du mois, et le bouton Enregistrer garde une position fixe (le message vient APRÈS). */}
@@ -319,8 +356,33 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
             : null}
       </div>
 
-      {doctors.length === 0 ? (
-        <p className="text-sm text-gray-400">Aucun médecin.</p>
+      {removalNotice && (
+        <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          <p className="font-semibold">
+            ⚠ Le planning publié de {removalNotice.month} contient encore {removalNotice.name} :
+            {' '}{removalNotice.gardes} garde(s){removalNotice.gardeDays.length > 0 && <> (le{removalNotice.gardeDays.length > 1 ? 's' : ''} {removalNotice.gardeDays.join(', ')})</>},
+            {` ${removalNotice.jours} jour(s) affecté(s). Rien n'a été modifié.`}
+          </p>
+          <p className="mt-1">Au choix, depuis « Planning des gardes » :</p>
+          <ul className="ml-5 list-disc">
+            <li><b>Le laisser tel quel</b> si le retrait ne concerne que les mois à venir ou une erreur de saisie ;</li>
+            <li><b>Le corriger à la main</b> (« Modifier » le planning publié) pour réattribuer ses gardes et postes, puis republier ;</li>
+            <li><b>Régénérer</b> le mois (sans lui) puis republier — attention, tout le mois est recalculé.</li>
+          </ul>
+        </div>
+      )}
+
+      {rosterIds === null ? (
+        <p className="text-sm text-gray-400">Chargement…</p>
+      ) : !isAdmin && !onRoster ? (
+        <p className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
+          {`Tu n'es pas inscrit au planning de ${monthLabel}. Si c'est une erreur, contacte l'administrateur.`}
+        </p>
+      ) : visible.length === 0 ? (
+        <p className="rounded border border-gray-200 bg-gray-50 p-3 text-sm text-gray-600">
+          {`La liste des médecins de ${monthLabel} n'est pas encore établie par l'administrateur.`}
+          {isAdmin && <> Coche-les (case « Ce mois ») dans <Link href="/admin" className="font-medium text-blue-600 hover:underline">Planning des gardes</Link>.</>}
+        </p>
       ) : (
         // Calendrier en ligne : 1er → fin du mois sur une ligne par médecin.
         <div className="overflow-x-auto rounded-lg border border-gray-200">
@@ -337,12 +399,21 @@ export default function DispoClient({ isAdmin, doctorId }: { isAdmin: boolean; d
               </tr>
             </thead>
             <tbody>
-              {doctors.map((doc) => {
+              {visible.map((doc) => {
                 const editable = canEdit(doc);
                 const mine = !isAdmin && doc.id === doctorId;
                 return (
                   <tr key={doc.id}>
-                    <td className={`sticky left-0 z-10 border-r border-gray-200 px-2 py-1.5 text-left whitespace-nowrap ${mine ? 'bg-blue-50 font-semibold text-blue-900' : 'bg-white font-medium'}`}>{doc.name}</td>
+                    <td className={`sticky left-0 z-10 border-r border-gray-200 px-2 py-1.5 text-left whitespace-nowrap ${mine ? 'bg-blue-50 font-semibold text-blue-900' : 'bg-white font-medium'}`}>
+                      <span className="flex items-center justify-between gap-2">
+                        {doc.name}
+                        {isAdmin && (
+                          <button onClick={() => removeFromMonth(doc)} title={`Retirer ${doc.name} du planning de ${monthLabel}`}
+                            aria-label={`Retirer ${doc.name} du planning de ${monthLabel}`}
+                            className="rounded px-1 text-xs text-gray-400 hover:bg-red-50 hover:text-red-600">✕</button>
+                        )}
+                      </span>
+                    </td>
                     {days.map((d) => {
                       const c = cellLook(doc.name, d.day);
                       const refused = conge[doc.name]?.[d.day] === 'refused';
