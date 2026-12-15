@@ -15,7 +15,7 @@ type Doctor = {
   id: number; name: string; universitaire: boolean; university_ratio: number;
   part_time: boolean; part_time_ratio: number; acupuncture: boolean;
   acu_lundi: boolean; acu_mercredi: boolean; douleur_poids: number;
-  force_g2: boolean; no_s: boolean; no_hc: boolean; presence: boolean; irm: boolean; has_account: boolean;
+  force_g2: boolean; no_s: boolean; no_hc: boolean; presence: boolean; irm: boolean; pediatre: boolean; has_account: boolean;
 };
 type ApiDay = { day: number; weekday: number; isWeekend: boolean; isHoliday: boolean };
 type Equity = { count: Record<string, number>; weekendCount: Record<string, number>; heavyCount: Record<string, number>; spread: number };
@@ -241,7 +241,10 @@ export default function AdminClient() {
     try {
       const res = await fetch('/api/generate', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ year, month, doctors: active.map((d) => d.name), availability, profiles, univConstraints, tpPreferred, presenceAccepted, holidays: parseDays(holidays), acupuncture: acuOn }),
+        body: JSON.stringify({ year, month, doctors: active.map((d) => d.name), availability, profiles, univConstraints, tpPreferred, presenceAccepted,
+          // Règle pédiatre (stricte) : toujours envoyée — au plus 1 non-pédiatre par garde.
+          pediatres: active.filter((d) => d.pediatre).map((d) => d.name),
+          holidays: parseDays(holidays), acupuncture: acuOn }),
       });
       setResult((await res.json()) as GenResult);
     } catch (e) {
@@ -253,9 +256,9 @@ export default function AdminClient() {
 
   // Règles de profil par nom de médecin, pour les vérifications de la grille éditée.
   const rulesByName = Object.fromEntries(
-    doctors.map((d) => [d.name, { forceG2: d.force_g2, noS: d.no_s, noHC: d.no_hc }]),
+    doctors.map((d) => [d.name, { forceG2: d.force_g2, noS: d.no_s, noHC: d.no_hc, pediatre: d.pediatre }]),
   );
-  const editWarnings = edit ? checkGrid(edit.days, edit.grid, rulesByName) : [];
+  const editWarnings = edit ? checkGrid(edit.days, edit.grid, rulesByName, { pediatreRule: true }) : [];
   const editEquity = edit ? recomputeEquity(edit.days, edit.grid, edit.baseEquity) : null;
   const editedKeys = edit ? diffKeys(edit.baseGrid, edit.grid) : undefined;
 
@@ -363,6 +366,7 @@ export default function AdminClient() {
                   <th className="pr-4" title="Ce médecin ne reçoit jamais le poste HC (hors clinique)">Jamais HC</th>
                   <th className="pr-4" title="Éligible au poste P (présence) — posé quand ≥ 12 travaillants">P</th>
                   <th className="pr-4" title="Habilité au poste IRM — posé chaque mardi sauf le dernier mardi du mois">IRM</th>
+                  <th className="pr-4" title="Pédiatre — chaque garde (G1+G2) compte au plus un non-pédiatre">Ped</th>
                   <th className="pr-4">Douleur</th>
                   <th className="pr-4">Compte</th><th></th>
                 </tr>
@@ -383,6 +387,7 @@ export default function AdminClient() {
                     <td className="pr-4"><input type="checkbox" checked={d.no_hc} onChange={(e) => patchDoctor(d.id, { no_hc: e.target.checked })} title="Jamais le poste HC (hors clinique)" /></td>
                     <td className="pr-4"><input type="checkbox" checked={d.presence} onChange={(e) => patchDoctor(d.id, { presence: e.target.checked })} title="Éligible au poste P (présence)" /></td>
                     <td className="pr-4"><input type="checkbox" checked={d.irm} onChange={(e) => patchDoctor(d.id, { irm: e.target.checked })} title="Habilité au poste IRM (mardis sauf le dernier)" /></td>
+                    <td className="pr-4"><input type="checkbox" checked={d.pediatre} onChange={(e) => patchDoctor(d.id, { pediatre: e.target.checked })} title="Pédiatre — au plus un non-pédiatre par garde" /></td>
                     <td className="pr-4">
                       <select className="rounded border border-gray-300 px-1 py-0.5" value={d.douleur_poids ?? 0} onChange={(e) => patchDoctor(d.id, { douleur_poids: Number(e.target.value) })}>
                         <option value={0}>Non</option>

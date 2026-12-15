@@ -110,6 +110,10 @@ export interface PlanningInput {
    * un P accepté ne reçoit pas de P automatique en plus.
    */
   presenceAccepted?: Record<DoctorId, number[]>;
+  /** Règle pédiatre (stricte) : médecins cochés « Ped ». Fournie (même vide) ⇒ au plus UN
+   * non-pédiatre par garde (G1+G2 du jour) ; sinon le mois est `infeasible` avec la garde en
+   * cause. Absente ⇒ règle inactive (voir GardeInput.pediatres). */
+  pediatres?: DoctorId[];
   /** Mode d'équité du comptage des gardes (voir GardeInput) : 'carry' (défaut) ou 'solde'. */
   equityMode?: 'carry' | 'solde';
   /** Solde cumulé par médecin depuis l'ancrage (mode 'solde' uniquement). */
@@ -409,6 +413,8 @@ export async function solvePlanning(input: PlanningInput): Promise<PlanningResul
     forceG2: [...neverG1],
     // Jours de P accepté : s'il est de garde, ce médecin ne peut être que G1 (→ P+G1).
     g1Only: Object.fromEntries(doctors.filter((doc) => pAccepted[doc].size).map((doc) => [doc, [...pAccepted[doc]]])),
+    // Règle pédiatre : au plus 1 non-pédiatre par garde (stricte, jamais relâchée).
+    pediatres: input.pediatres,
     // Équité V2 (solde) : transmis tels quels — le moteur reste pur, la route calcule le solde.
     equityMode: input.equityMode,
     solde: input.solde,

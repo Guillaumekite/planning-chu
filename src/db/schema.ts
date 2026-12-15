@@ -36,6 +36,8 @@ ALTER TABLE doctors ADD COLUMN IF NOT EXISTS no_hc boolean NOT NULL DEFAULT fals
 ALTER TABLE doctors ADD COLUMN IF NOT EXISTS presence boolean NOT NULL DEFAULT false;
 -- "IRM" : habilité au poste IRM (posé chaque mardi sauf le dernier mardi du mois).
 ALTER TABLE doctors ADD COLUMN IF NOT EXISTS irm boolean NOT NULL DEFAULT false;
+-- "Ped" : pédiatre. Règle stricte des gardes : au plus UN non-pédiatre par garde (G1+G2 du jour).
+ALTER TABLE doctors ADD COLUMN IF NOT EXISTS pediatre boolean NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS users (
   id                   serial PRIMARY KEY,

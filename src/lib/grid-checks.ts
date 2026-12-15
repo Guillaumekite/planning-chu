@@ -4,7 +4,7 @@
 import { computePostCounter, type CounterDay } from './garde-counter';
 
 export type Grid = Record<string, Record<number, string>>;
-export type DoctorRules = { forceG2?: boolean; noS?: boolean; noHC?: boolean };
+export type DoctorRules = { forceG2?: boolean; noS?: boolean; noHC?: boolean; pediatre?: boolean };
 
 // Même forme que EquityReport du moteur (src/engine/types.ts), clés = noms de médecins.
 export type GridEquity = {
@@ -37,14 +37,29 @@ const REST_AFTER_GARDE = new Set(['', 'RS', 'CA', 'ABS']);
  *  - composition de chaque jour (G1/G2 uniques, S/CS/Ped/blocs — via computePostCounter,
  *    même contrôle que la ligne « Contrôle » du compteur des postes) ;
  *  - règles de profil (« Jamais G1 », « Pas de S », « Jamais HC ») ;
- *  - repos : gardes deux jours de suite, jour travaillé juste après une garde.
+ *  - repos : gardes deux jours de suite, jour travaillé juste après une garde ;
+ *  - règle pédiatre (si `opts.pediatreRule`) : jamais deux non-pédiatres sur la même garde.
  */
 export function checkGrid(
   days: CounterDay[],
   grid: Grid,
   rules: Record<string, DoctorRules> = {},
+  opts: { pediatreRule?: boolean } = {},
 ): string[] {
   const warnings: string[] = [];
+
+  // Règle pédiatre : au plus 1 non-pédiatre parmi les médecins de garde (G1/G2) du jour.
+  if (opts.pediatreRule) {
+    for (const cd of days) {
+      const nonPed = Object.entries(grid)
+        .filter(([doc, cells]) => gardeRole(cells[cd.day]) && !rules[doc]?.pediatre)
+        .map(([doc]) => doc)
+        .sort();
+      if (nonPed.length >= 2) {
+        warnings.push(`Garde du ${cd.day} : ${nonPed.join(' et ')} ne sont pas pédiatres — au plus un non-pédiatre par garde.`);
+      }
+    }
+  }
 
   // Composition des jours — réutilise le self-check du compteur des postes.
   const pc = computePostCounter(grid, days);

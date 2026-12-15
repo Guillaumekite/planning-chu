@@ -610,3 +610,128 @@ describe('solveGardes — mode solde (équité V2)', () => {
     expect(JSON.stringify(a)).toBe(JSON.stringify(b));
   });
 });
+
+describe('solveGardes — règle pédiatre : au plus 1 non-pédiatre par garde (G1+G2 du jour)', () => {
+  /** Chaque jour du mois : au moins un des deux médecins de garde est pédiatre. */
+  function assertPedRule(res: GardeResult, peds: string[]) {
+    if (res.status !== 'feasible') throw new Error(`attendu faisable, reçu : ${res.reason}`);
+    const byDay: Record<number, string[]> = {};
+    for (const a of res.assignments) (byDay[a.day] ??= []).push(a.doctorId);
+    for (const [day, docs] of Object.entries(byDay)) {
+      const nonPed = docs.filter((d) => !peds.includes(d));
+      expect(nonPed.length, `garde du ${day} : ${docs.join(' + ')}`).toBeLessThanOrEqual(1);
+    }
+  }
+
+  it('cas normal : 14 médecins dont 7 pédiatres → faisable, jamais 2 non-pédiatres ensemble', async () => {
+    const docs = doctors(14);
+    const peds = docs.slice(0, 7);
+    const input: GardeInput = { year: 2026, month: 4, doctors: docs, pediatres: peds };
+    const res = await solveGardes(input);
+    assertHardInvariants(res, input);
+    assertPedRule(res, peds);
+  });
+
+  for (let seed = 1; seed <= 4; seed++) {
+    it(`cas normal avec indisponibilités aléatoires : la recherche locale ne casse jamais la règle (seed ${seed})`, async () => {
+      const rng = mulberry32(100 + seed);
+      const docs = doctors(16);
+      const peds = docs.filter((_, i) => i % 2 === 0); // 8 pédiatres
+      const gardeBlocked: Record<string, number[]> = {};
+      for (const doc of docs) {
+        const k = randInt(rng, 4);
+        gardeBlocked[doc] = [...new Set(Array.from({ length: k }, () => 1 + randInt(rng, 30)))];
+      }
+      const input: GardeInput = { year: 2026, month: 4, doctors: docs, gardeBlocked, pediatres: peds };
+      const res = await solveGardes(input);
+      assertHardInvariants(res, input);
+      assertPedRule(res, peds);
+    });
+  }
+
+  it('peu de pédiatres (5 sur 14) : chaque garde a quand même son pédiatre', async () => {
+    const docs = doctors(14);
+    const peds = docs.slice(0, 5); // 5 × 6 gardes = 30 = juste un pédiatre par jour en avril
+    const input: GardeInput = { year: 2026, month: 4, doctors: docs, pediatres: peds };
+    const res = await solveGardes(input);
+    assertHardInvariants(res, input);
+    assertPedRule(res, peds);
+  });
+
+  it('un seul pédiatre dispo un jour donné → c\'est lui qui est de garde ce jour-là', async () => {
+    const docs = doctors(14);
+    const peds = docs.slice(0, 7);
+    // Le 15, seul D01 parmi les pédiatres est disponible.
+    const gardeBlocked = Object.fromEntries(peds.filter((p) => p !== 'D01').map((p) => [p, [15]]));
+    const input: GardeInput = { year: 2026, month: 4, doctors: docs, gardeBlocked, pediatres: peds };
+    const res = await solveGardes(input);
+    assertHardInvariants(res, input);
+    assertPedRule(res, peds);
+    if (res.status === 'feasible') {
+      expect(res.assignments.filter((a) => a.day === 15).map((a) => a.doctorId)).toContain('D01');
+    }
+  });
+
+  it('deux G+ non-pédiatres le même jour : un seul est retenu (tirage), avec avertissement', async () => {
+    const docs = doctors(14);
+    const peds = docs.slice(0, 7);
+    const res = await solveGardes({
+      year: 2026, month: 4, doctors: docs, pediatres: peds, wishes: { D10: [9], D11: [9] },
+    });
+    assertPedRule(res, peds);
+    if (res.status !== 'feasible') return;
+    const d9 = res.assignments.filter((a) => a.day === 9).map((a) => a.doctorId);
+    expect(d9.filter((d) => d === 'D10' || d === 'D11')).toHaveLength(1);
+    expect(res.warnings.some((w) => w.includes('le 9') && w.includes('non-pédiatre'))).toBe(true);
+    // La règle ne fait pas sauter les autres G+ du mois.
+    expect(res.warnings.some((w) => w.includes('Impossible d\'honorer tous les G+'))).toBe(false);
+  });
+
+  it('impossible : aucun pédiatre disponible un jour → conflit signalé avec la date, pas de planning', async () => {
+    const docs = doctors(14);
+    const peds = docs.slice(0, 4);
+    const gardeBlocked = Object.fromEntries(peds.map((p) => [p, [12, 20]]));
+    const res = await solveGardes({ year: 2026, month: 4, doctors: docs, gardeBlocked, pediatres: peds });
+    expect(res.status).toBe('infeasible');
+    if (res.status !== 'infeasible') return;
+    expect(res.day).toBe(12);
+    expect(res.reason).toContain('pédiatre');
+    expect(res.reason).toContain('12 (dim)');
+    expect(res.reason).toContain('20 (lun)');
+  });
+
+  it('impossible : aucun pédiatre coché dans l\'effectif du mois', async () => {
+    const res = await solveGardes({ year: 2026, month: 4, doctors: doctors(14), pediatres: [] });
+    expect(res.status).toBe('infeasible');
+    if (res.status === 'infeasible') expect(res.reason).toContain('aucun pédiatre');
+  });
+
+  it('impossible : trop peu de pédiatres pour couvrir le mois (3 × 7 < 30 gardes)', async () => {
+    const docs = doctors(14);
+    const res = await solveGardes({ year: 2026, month: 4, doctors: docs, pediatres: docs.slice(0, 3) });
+    expect(res.status).toBe('infeasible');
+    if (res.status === 'infeasible') {
+      expect(res.reason).toContain('pédiatre');
+      expect(res.reason).toContain('21');
+    }
+  });
+
+  it('impossible à cause du repos : capacité suffisante mais un seul pédiatre 3 jours de suite', async () => {
+    const docs = doctors(14);
+    const peds = docs.slice(0, 7);
+    // Les 10, 11 et 12, seul D01 est disponible parmi les pédiatres : il devrait enchaîner trois
+    // gardes consécutives, ce que le repos de sécurité interdit (même au palier dégradé).
+    const gardeBlocked = Object.fromEntries(peds.filter((p) => p !== 'D01').map((p) => [p, [10, 11, 12]]));
+    const res = await solveGardes({ year: 2026, month: 4, doctors: docs, gardeBlocked, pediatres: peds });
+    expect(res.status).toBe('infeasible');
+    if (res.status !== 'infeasible') return;
+    expect(res.reason).toContain('pédiatre');
+    expect(res.reason).toContain('10 (ven)');
+    expect(res.day).toBe(10);
+  });
+
+  it('sans liste de pédiatres (pediatres absent) : règle inactive, comportement inchangé', async () => {
+    const a = await solveGardes({ year: 2026, month: 4, doctors: doctors(14) });
+    expect(a.status).toBe('feasible');
+  });
+});
