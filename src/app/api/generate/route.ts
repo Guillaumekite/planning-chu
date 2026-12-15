@@ -40,6 +40,8 @@ const BodySchema = z.object({
   tpPreferred: z.record(z.string(), z.array(z.number().int().min(1).max(31))).optional(),
   // P (présence) demandés par le médecin et ACCEPTÉS par l'admin — posés d'office.
   presenceAccepted: z.record(z.string(), z.array(z.number().int().min(1).max(31))).optional(),
+  // Règle pédiatre (stricte) : médecins cochés « Ped ». Fournie ⇒ au plus 1 non-pédiatre par garde.
+  pediatres: z.array(z.string().min(1)).optional(),
 });
 
 export async function POST(req: Request) {
@@ -100,6 +102,7 @@ export async function POST(req: Request) {
       univConstraints: input.univConstraints,
       tpPreferred: input.tpPreferred,
       presenceAccepted: input.presenceAccepted,
+      pediatres: input.pediatres,
       carryCount: prevEq.count,
       carryHeavy: prevEq.heavyCount,
       carryWeekend: prevEq.weekendCount,

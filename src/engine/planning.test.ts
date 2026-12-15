@@ -1076,3 +1076,37 @@ describe('solvePlanning — P acceptés (demandes de présence validées par l\'
     expect(['P', 'P+G1', 'RS']).toContain(res.grid.D01[9]);
   });
 });
+
+describe('solvePlanning — règle pédiatre : au plus 1 non-pédiatre par garde', () => {
+  const gardeRoleOf = (cell: string | undefined) => (cell ? (cell.split('+')[1] ?? cell.split('+')[0]) : '');
+
+  it('planning complet (profils, P accepté, congés) : chaque garde compte au moins un pédiatre', async () => {
+    const docs = doctors(14);
+    const peds = docs.slice(0, 6);
+    const res = await solvePlanning({
+      year: 2026, month: 4, doctors: docs, pediatres: peds,
+      profiles: { D01: { forceG2: true }, D08: { presence: true }, D09: { irm: true }, D10: { irm: true }, D11: { universitaire: true, universityRatio: 50 } },
+      availability: { D02: { 6: 'conge', 7: 'conge', 8: 'conge' }, D12: { 14: 'conge', 15: 'conge' } },
+      presenceAccepted: { D08: [9] },
+    });
+    if (res.status !== 'feasible') throw new Error(`attendu faisable : ${res.reason}`);
+    for (const cd of res.days) {
+      const onGarde = docs.filter((d) => ['G1', 'G2'].includes(gardeRoleOf(res.grid[d][cd.day])));
+      expect(onGarde, `jour ${cd.day}`).toHaveLength(2);
+      expect(onGarde.filter((d) => !peds.includes(d)).length, `garde du ${cd.day} : ${onGarde.join(' + ')}`).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it('conflit : le moteur renvoie infeasible avec la date, sans grille trichée', async () => {
+    const docs = doctors(14);
+    const peds = docs.slice(0, 3);
+    const availability = Object.fromEntries(peds.map((p) => [p, { 16: 'conge' as const }]));
+    const res = await solvePlanning({ year: 2026, month: 4, doctors: docs, pediatres: peds, availability });
+    expect(res.status).toBe('infeasible');
+    if (res.status === 'infeasible') {
+      expect(res.reason).toContain('pédiatre');
+      expect(res.reason).toContain('16 (jeu)');
+      expect(res.day).toBe(16);
+    }
+  });
+});

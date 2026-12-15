@@ -72,6 +72,11 @@ export interface GardeInput {
    * accepté : la G2 est interdite, la G1 permise → P+G1). Deux médecins « G1 seulement » ne sont
    * jamais de garde le même jour. */
   g1Only?: Record<DoctorId, number[]>;
+  /** Règle pédiatre (règle STRICTE, jamais relâchée) : médecins cochés « Ped » ce mois-ci.
+   * Quand la liste est fournie (même vide), chaque garde (paire G1+G2 d'un jour) compte AU PLUS
+   * UN non-pédiatre. Si aucune répartition ne le permet, le résultat est `infeasible` avec la
+   * garde (date) en cause — jamais un planning qui contourne la règle. Absent = règle inactive. */
+  pediatres?: DoctorId[];
   /** Mode d'équité du COMPTAGE (spec 2026-10-21). `'carry'` (défaut) = rattrapage historique
    * sur le dernier mois publié (±1, cibles arrondies). `'solde'` = cibles ENTIÈRES floor/ceil
    * de la part (écart ≤ 1 à poids égal) ; le `solde` décide qui reçoit les cibles hautes. */

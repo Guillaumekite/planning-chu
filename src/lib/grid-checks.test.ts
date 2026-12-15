@@ -203,3 +203,26 @@ describe('checkGrid — IRM jamais avec G2 (correction du 23/10)', () => {
     expect(ok.some((w) => w.includes('IRM+G2'))).toBe(false);
   });
 });
+
+describe('checkGrid — règle pédiatre (édition manuelle)', () => {
+  it('signale une garde tenue par deux non-pédiatres, avec la date', () => {
+    // Jours impairs : A+C de garde ; jours pairs : B+D. Seuls A et B sont pédiatres → OK partout.
+    const rules = { A: { pediatre: true }, B: { pediatre: true }, C: {}, D: {} };
+    expect(checkGrid(week(), gardesOk(), rules, { pediatreRule: true }).filter((w) => w.includes('pédiatre'))).toEqual([]);
+    // B n'est plus pédiatre → les jours pairs (B+D) sont en conflit.
+    const w = checkGrid(week(), gardesOk(), { ...rules, B: {} }, { pediatreRule: true }).filter((x) => x.includes('pédiatre'));
+    expect(w).toEqual([
+      'Garde du 2 : B et D ne sont pas pédiatres — au plus un non-pédiatre par garde.',
+      'Garde du 4 : B et D ne sont pas pédiatres — au plus un non-pédiatre par garde.',
+      'Garde du 6 : B et D ne sont pas pédiatres — au plus un non-pédiatre par garde.',
+    ]);
+  });
+
+  it('compte aussi les gardes combinées (U+G1, P+G1…) et reste inactive sans l\'option', () => {
+    const grid = gardesOk();
+    grid.A[1] = 'U+G1';
+    const w = checkGrid(week(), grid, {}, { pediatreRule: true });
+    expect(w).toContain('Garde du 1 : A et C ne sont pas pédiatres — au plus un non-pédiatre par garde.');
+    expect(checkGrid(week(), grid, {}).some((x) => x.includes('pédiatre'))).toBe(false);
+  });
+});

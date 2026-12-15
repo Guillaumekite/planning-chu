@@ -146,6 +146,9 @@ export async function solveGardes(input: GardeInput): Promise<GardeResult> {
 
   const isBlocked = (d: number, doc: DoctorId) => (blocked[doc] ?? []).includes(d);
   const wants = (d: number, doc: DoctorId) => (wishes[doc] ?? []).includes(d);
+  // Règle pédiatre (stricte) : null = inactive ; sinon au plus 1 non-pédiatre par garde.
+  const peds = input.pediatres ? new Set(input.pediatres.filter((d) => doctors.includes(d))) : null;
+  const isNonPed = (doc: DoctorId) => peds !== null && !peds.has(doc);
 
   // ---- Weekend cap adaptatif (mode « doublon » uniquement) : le plus petit cap total qui rende
   // les places de week-end couvrables quand les règles par type de jour sont levées (spec §1.4).
@@ -191,7 +194,9 @@ export async function solveGardes(input: GardeInput): Promise<GardeResult> {
   const forced = new Set<string>();
   for (const [dStr, docsW] of Object.entries(wishersByDay)) {
     const d = Number(dStr);
-    if (docsW.length <= 2) {
+    // Règle pédiatre : deux G+ non-pédiatres ne peuvent pas être forcés sur la même garde.
+    const pedClash = docsW.filter(isNonPed).length >= 2;
+    if (docsW.length <= 2 && !pedClash) {
       for (const doc of docsW) forced.add(`${d}|${doc}`);
     } else {
       const pool = [...docsW].sort(); // stable base order, then seeded Fisher-Yates shuffle
@@ -200,11 +205,20 @@ export async function solveGardes(input: GardeInput): Promise<GardeResult> {
         const j = Math.floor(rng() * (i + 1));
         [pool[i], pool[j]] = [pool[j], pool[i]];
       }
-      const winners = pool.slice(0, 2).sort();
-      const losers = pool.slice(2).sort();
+      // Gagnants dans l'ordre du tirage, en sautant un 2e non-pédiatre (règle pédiatre).
+      const winners: DoctorId[] = [];
+      for (const doc of pool) {
+        if (winners.length === 2) break;
+        if (isNonPed(doc) && winners.some(isNonPed)) continue;
+        winners.push(doc);
+      }
+      winners.sort();
+      const losers = pool.filter((doc) => !winners.includes(doc)).sort();
       for (const doc of winners) forced.add(`${d}|${doc}`);
       warnings.push(
-        `${docsW.length} G+ le ${d} pour 2 places : tirage au sort → retenus ${winners.join(' et ')} ; non retenu(s) : ${losers.join(', ')}.`,
+        pedClash
+          ? `G+ le ${d} de ${pool.filter(isNonPed).sort().join(', ')} : au plus un non-pédiatre par garde → tirage au sort, retenu(s) ${winners.join(' et ')} ; non retenu(s) : ${losers.join(', ')}.`
+          : `${docsW.length} G+ le ${d} pour 2 places : tirage au sort → retenus ${winners.join(' et ')} ; non retenu(s) : ${losers.join(', ')}.`,
       );
     }
   }
@@ -249,6 +263,50 @@ export async function solveGardes(input: GardeInput): Promise<GardeResult> {
     };
   }
 
+  // Pré-contrôles de la règle pédiatre : chaque garde doit compter au moins un pédiatre.
+  // Conflits signalés avec leurs dates — la règle n'est jamais relâchée.
+  if (peds !== null) {
+    if (peds.size === 0) {
+      return {
+        status: 'infeasible',
+        day: days[0].day,
+        reason:
+          `Règle pédiatre : aucun pédiatre dans l'effectif du mois. Chaque garde (G1+G2) doit compter ` +
+          `au moins un pédiatre — coche la case « Ped » des pédiatres qui travaillent ce mois-ci.`,
+        eligible: [],
+      };
+    }
+    const noPedDays = days.filter((cd) => ![...peds].some((p) => !isBlocked(cd.day, p)));
+    if (noPedDays.length > 0) {
+      const first = noPedDays[0];
+      return {
+        status: 'infeasible',
+        day: first.day,
+        reason:
+          `Règle pédiatre : aucun pédiatre disponible pour la garde du ` +
+          `${noPedDays.map((cd) => `${cd.day} (${FR_WEEKDAY[cd.weekday]})`).join(', ')}. ` +
+          `Deux non-pédiatres ne peuvent pas être de garde ensemble : libère un pédiatre ` +
+          `(congé, G−, temps partiel…) ou ajoute un pédiatre au roster.`,
+        eligible: doctors.filter((doc) => !isBlocked(first.day, doc)),
+      };
+    }
+    const pedCapacity = [...peds].reduce(
+      (s, p) => s + Math.min(cap[p], days.filter((cd) => !isBlocked(cd.day, p)).length), 0,
+    );
+    if (pedCapacity < days.length) {
+      return {
+        status: 'infeasible',
+        day: days[0].day,
+        reason:
+          `Règle pédiatre : ${days.length} gardes à couvrir avec au moins un pédiatre chacune, mais les ` +
+          `${peds.size} pédiatre(s) du mois ne peuvent en assurer que ${pedCapacity} au maximum ` +
+          `(limite de ${MAX_GARDES_PER_MONTH} gardes/médecin/mois, indisponibilités déduites). ` +
+          `Ajoute un pédiatre au roster ou réduis leurs indisponibilités.`,
+        eligible: [...peds],
+      };
+    }
+  }
+
   // ---- Step 1: feasibility MILP (fast). Relaxation ladder if over-constrained: first raise the
   // weekend cap a notch, then drop the G+ forcing, then both — each step adds an admin warning.
   // ---- Échelle de relaxation (spec §1.4) : on essaie d'abord TOUTES les règles, puis on
@@ -274,6 +332,7 @@ export async function solveGardes(input: GardeInput): Promise<GardeResult> {
     : computeGardeTargets(doctors, 2 * days.length, input.fte ?? {}, carryCount, input.carryWorked ?? {});
   let plan: WishPlan = { forced, cap: capHard, weCap: MAX_WEEKEND_GARDES, restGap: 3, weekendDup: false, weekendWishes };
   let feasible: Record<string, boolean> | null = null;
+  let lastTried: WishPlan = plan; // palier le plus relâché essayé (diagnostic pédiatre)
   for (const lv of levels) {
     const forcedLv = lv.dropG ? new Set<string>() : forced;
     // Restriction WE (spec §1.2) portée par les G+ FORCÉS de ce palier : un médecin dont un G+
@@ -291,6 +350,7 @@ export async function solveGardes(input: GardeInput): Promise<GardeResult> {
       weekendDup: lv.weDup,
       weekendWishes: weekendForced,
     };
+    lastTried = p;
     feasible = await solveFeasibility(input, days, weights, p, targets);
     if (feasible) {
       plan = p;
@@ -303,6 +363,25 @@ export async function solveGardes(input: GardeInput): Promise<GardeResult> {
     }
   }
   if (!feasible) {
+    // Règle pédiatre : si le mois devient faisable SANS elle (au palier le plus relâché), c'est
+    // elle qui bloque — on le dit, avec la garde la plus tendue en pédiatres. Jamais relâchée.
+    if (peds !== null && (await solveFeasibility({ ...input, pediatres: undefined }, days, weights, lastTried, targets))) {
+      const pedsAvail = (cd: CalendarDay) => [...peds].filter((p) => !isBlocked(cd.day, p));
+      let tight = days[0];
+      for (const cd of days) if (pedsAvail(cd).length < pedsAvail(tight).length) tight = cd;
+      const avail = pedsAvail(tight);
+      return {
+        status: 'infeasible',
+        day: tight.day,
+        reason:
+          `Règle pédiatre : impossible de placer au moins un pédiatre sur chaque garde sans enfreindre ` +
+          `le repos de sécurité ou les plafonds de gardes — pas assez de pédiatres disponibles. ` +
+          `Garde la plus tendue : le ${tight.day} (${FR_WEEKDAY[tight.weekday]}), ` +
+          `${avail.length} pédiatre(s) disponible(s)${avail.length ? ` (${avail.sort().join(', ')})` : ''}. ` +
+          `Libère un pédiatre autour de cette date ou ajoute un pédiatre au roster.`,
+        eligible: doctors.filter((doc) => !isBlocked(tight.day, doc)),
+      };
+    }
     let tightest = days[0];
     let minEligible = Infinity;
     for (const cd of days) {
@@ -336,7 +415,7 @@ export async function solveGardes(input: GardeInput): Promise<GardeResult> {
   // Jours « G1 seulement » (P accepté) : clé `${day}|${doc}`.
   const g1Only = new Set<string>();
   for (const [doc, ds] of Object.entries(input.g1Only ?? {})) for (const d of ds) g1Only.add(`${d}|${doc}`);
-  polishEquity(days, doctors, assigned, blocked, targets, carryHeavy, carryWeekend, input.fte ?? {}, plan, forceG2, input.weeklyExpected ?? {}, new Set(input.minTwo ?? []), g1Only);
+  polishEquity(days, doctors, assigned, blocked, targets, carryHeavy, carryWeekend, input.fte ?? {}, plan, forceG2, input.weeklyExpected ?? {}, new Set(input.minTwo ?? []), g1Only, peds);
 
   // ---- Build result ----
   const count: Record<DoctorId, number> = {};
@@ -778,6 +857,17 @@ async function solveFeasibility(
       if (vars.length >= 2) subjectTo.push({ name: `g1only_${d}`, vars, bnds: { type: glpk.GLP_UP, lb: 0, ub: 1 } });
     }
   }
+  // Règle pédiatre (STRICTE, présente à tous les paliers de relaxation) : au plus UN
+  // non-pédiatre par garde — avec G1+G2 = 2, chaque garde compte donc au moins un pédiatre.
+  if (input.pediatres) {
+    const pedSet = new Set(input.pediatres);
+    for (const cd of days) {
+      const vars = doctors
+        .filter((doc) => !pedSet.has(doc) && allowed(cd.day, doc))
+        .map((doc) => ({ name: gv(cd.day, doc), coef: 1 }));
+      if (vars.length >= 2) subjectTo.push({ name: `nonped_${cd.day}`, vars, bnds: { type: glpk.GLP_UP, lb: 0, ub: 1 } });
+    }
+  }
   // Forced G+ (≤ 2 wishers that day): the doctor's garde on that day is REQUIRED.
   for (const key of plan.forced) {
     const [dStr, doc] = key.split('|');
@@ -823,10 +913,15 @@ function polishEquity(
   weeklyExpected: Record<DoctorId, number[][]>,
   minTwo: Set<DoctorId>,
   g1Only: Set<string> = new Set(),
+  peds: Set<DoctorId> | null = null,
 ) {
-  // Deux médecins « G1 seulement » le même jour formeraient une paire sans G2 possible.
-  const g1Clash = (x: DoctorId | undefined, y: DoctorId, day: number) =>
-    x !== undefined && g1Only.has(`${day}|${x}`) && g1Only.has(`${day}|${y}`);
+  // Paire interdite pour la garde du jour `day` (partenaire restant x + entrant y) :
+  //  - deux médecins « G1 seulement » formeraient une paire sans G2 possible ;
+  //  - règle pédiatre (stricte) : jamais deux non-pédiatres sur la même garde.
+  const pairClash = (x: DoctorId | undefined, y: DoctorId, day: number) =>
+    x !== undefined &&
+    ((g1Only.has(`${day}|${x}`) && g1Only.has(`${day}|${y}`)) ||
+      (peds !== null && !peds.has(x) && !peds.has(y)));
   const isBlocked = (d: number, doc: DoctorId) => (blocked[doc] ?? []).includes(d);
   const dayList: Record<DoctorId, Set<number>> = {};
   // COUNT axis: MONTHLY count vs the doctor's monthly target (`targets`, which already folds in
@@ -1055,7 +1150,7 @@ function polishEquity(
           if (b === a) continue;
           if (assigned[di].includes(b)) continue;
           if (!canTake(b, cd.day)) continue;
-          if (g1Clash(assigned[di][0] === a ? assigned[di][1] : assigned[di][0], b, cd.day)) continue;
+          if (pairClash(assigned[di][0] === a ? assigned[di][1] : assigned[di][0], b, cd.day)) continue;
           // Fairness deltas vs each doctor's FTE-proportional target (count always; heavy/weekend on those days).
           let delta =
             W_COUNT * (sq(monthCount[a] - 1 - tgtCount[a]) + sq(monthCount[b] + 1 - tgtCount[b]) - sq(monthCount[a] - tgtCount[a]) - sq(monthCount[b] - tgtCount[b]));
@@ -1105,8 +1200,8 @@ function polishEquity(
               if (plan.forced.has(`${cdJ.day}|${b}`)) continue;
               if (assigned[di].includes(b) || assigned[dj].includes(a)) continue;
               if (!canTakeIgnoring(a, cdJ.day, cdI.day) || !canTakeIgnoring(b, cdI.day, cdJ.day)) continue;
-              if (g1Clash(assigned[di][0] === a ? assigned[di][1] : assigned[di][0], b, cdI.day)) continue;
-              if (g1Clash(assigned[dj][0] === b ? assigned[dj][1] : assigned[dj][0], a, cdJ.day)) continue;
+              if (pairClash(assigned[di][0] === a ? assigned[di][1] : assigned[di][0], b, cdI.day)) continue;
+              if (pairClash(assigned[dj][0] === b ? assigned[dj][1] : assigned[dj][0], a, cdJ.day)) continue;
               let delta = 0;
               const dH = (isHeavy(cdJ) ? 1 : 0) - (isHeavy(cdI) ? 1 : 0); // a perd I, gagne J
               if (dH !== 0) {
