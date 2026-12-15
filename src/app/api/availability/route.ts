@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getSession } from '@/lib/auth';
 import { getAvailability, setCell } from '@/lib/availability';
 import { queryOne } from '@/db/client';
+import { getRoster, isOnRoster } from '@/lib/doctors';
 
 export const runtime = 'nodejs';
 
@@ -13,8 +14,17 @@ export async function GET(req: Request) {
   const year = Number(url.searchParams.get('year'));
   const month = Number(url.searchParams.get('month'));
   if (!Number.isInteger(year) || !Number.isInteger(month)) return NextResponse.json({ error: 'Paramètres invalides' }, { status: 400 });
-  // Everyone sees every row (a doctor gets the others read-only); writes stay restricted in PUT.
-  return NextResponse.json(await getAvailability(year, month));
+  // Seuls les médecins cochés « Ce mois » pour ce mois (roster admin) sont renvoyés — filtrage
+  // en SQL, les données des décochés ne quittent pas la base. Un médecin coché voit les autres
+  // cochés en lecture seule ; un médecin NON coché ne reçoit rien (onRoster: false → message).
+  const doctorIds = await getRoster(year, month);
+  if (s.role !== 'admin' && (s.doctorId == null || !doctorIds.includes(s.doctorId))) {
+    return NextResponse.json({
+      onRoster: false, doctorIds: [],
+      availability: {}, congeStatus: {}, congeNote: {}, univ: {}, tpWork: {}, presence: {}, presenceNote: {},
+    });
+  }
+  return NextResponse.json({ onRoster: true, doctorIds, ...(await getAvailability(year, month, undefined, { rosterOnly: true })) });
 }
 
 const PutBody = z.object({
@@ -37,6 +47,10 @@ export async function PUT(req: Request) {
   // A doctor can only edit their own days; an admin must say which doctor.
   const doctorId = s.role === 'admin' ? parsed.data.doctorId : s.doctorId ?? undefined;
   if (doctorId == null) return NextResponse.json({ error: 'Médecin non identifié' }, { status: 400 });
+  // Un médecin non inscrit au planning du mois ne peut pas y saisir de disponibilités.
+  if (s.role !== 'admin' && !(await isOnRoster(parsed.data.year, parsed.data.month, doctorId))) {
+    return NextResponse.json({ error: "Tu n'es pas inscrit au planning de ce mois. Contacte l'administrateur." }, { status: 403 });
+  }
 
   // Le pinceau P n'existe que pour les médecins au profil « P » : un médecin sans ce profil ne
   // peut pas poser de demande (l'admin, lui, peut en poser pour n'importe qui).
